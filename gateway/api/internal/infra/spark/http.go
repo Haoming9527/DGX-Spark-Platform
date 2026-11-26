@@ -79,8 +79,8 @@ func (c *Controller) Handler() http.Handler {
 		}
 		decoder := json.NewDecoder(r.Body)
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&body) != nil || decoder.Decode(&struct{}{}) != io.EOF || (body.Action != "on" && body.Action != "shutdown") || !uuidPattern.MatchString(body.RequestID) {
-			failure(w, 400, "Expected an on or shutdown action and a UUID request_id.")
+		if decoder.Decode(&body) != nil || decoder.Decode(&struct{}{}) != io.EOF || !validAction(body.Action) || !uuidPattern.MatchString(body.RequestID) {
+			failure(w, 400, "Expected an on, shutdown or force_off action and a UUID request_id.")
 			return
 		}
 		op, status, code, message := c.Start(body.Action, body.RequestID, actor)

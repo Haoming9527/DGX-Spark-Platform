@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
 import {
@@ -54,6 +54,21 @@ export function Header({
   onSidebarToggle,
 }: HeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const modelDropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isDropdownOpen) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !modelDropdownRef.current?.contains(event.target)) {
+        setIsDropdownOpen(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    return () => document.removeEventListener("pointerdown", handlePointerDown, true);
+  }, [isDropdownOpen, setIsDropdownOpen]);
+
   const selected = models.find((m) => m.id === selectedModel);
   const hasModel = Boolean(selected);
   const modelUnavailable = isOffline || isSleeping || (!modelsLoading && models.length === 0);
@@ -187,7 +202,7 @@ export function Header({
             </button>
           </div>
 
-          <div className="min-w-0 max-w-[11rem] flex-1 sm:max-w-[14rem] lg:relative lg:max-w-none lg:flex-none">
+          <div ref={modelDropdownRef} className="min-w-0 max-w-[11rem] flex-1 sm:max-w-[14rem] lg:relative lg:max-w-none lg:flex-none">
             <button
               onClick={() => {
                 if (modelsLoading || modelUnavailable) return;

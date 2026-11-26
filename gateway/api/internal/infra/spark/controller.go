@@ -48,6 +48,8 @@ type Snapshot struct {
 	Operation               *Operation `json:"operation"`
 	CanPowerOn              bool       `json:"can_power_on"`
 	CanShutdown             bool       `json:"can_shutdown"`
+	CanForceOff             bool       `json:"can_force_off"`
+	ForceOffBlockedReason   *string    `json:"force_off_blocked_reason"`
 	ConfigurationError      *string    `json:"configuration_error"`
 	Error                   *string    `json:"error"`
 	PowerOnBlockedReason    *string    `json:"power_on_blocked_reason"`
@@ -84,6 +86,7 @@ type Controller struct {
 	setupError           string
 	mu                   sync.Mutex
 	operation            *Operation
+	cancelOperation      context.CancelFunc
 	requests             map[string]*Operation
 	reading              *meterReading
 	machine              string
@@ -123,7 +126,7 @@ func New(parent context.Context, cfg Config, gate *admission.Gate) *Controller {
 		}
 	}
 	// Recover power operations without treating monitoring failures as shutdowns.
-	if c.setupError == "" || (cfg.ControlKey != "" && cfg.SSHAddr != "") {
+	if cfg.ControlKey != "" {
 		j, state, err := openJournal(cfg.StateDir)
 		if err != nil {
 			c.storageFailedLocked()
@@ -210,6 +213,8 @@ func (c *Controller) snapshotLocked() Snapshot {
 	if s.Error == nil && !c.busyLocked() && c.reading != nil && c.reading.RelayState == "ON" {
 		s.Error = nullable(c.hostReadError)
 	}
+	_, _, forceReason := c.blockedLocked("force_off", false)
+	s.CanForceOff, s.ForceOffBlockedReason = forceReason == "", nullable(forceReason)
 	_, onCode, onReason := c.blockedLocked("on", false)
 	_, shutdownCode, shutdownReason := c.blockedLocked("shutdown", false)
 	s.PowerOnBlockedReason, s.ShutdownBlockedReason = nullable(onReason), nullable(shutdownReason)
@@ -287,11 +292,15 @@ func (c *Controller) Read(parent context.Context) Snapshot {
 	return c.snapshot()
 }
 
-// Start persists acceptance and pauses new inference only for shutdown.
+func validAction(action string) bool {
+	return action == "on" || action == "shutdown" || action == "force_off"
+}
+
+// Start persists acceptance before dispatching a power operation.
 func (c *Controller) Start(action, requestID, actor string) (Operation, int, string, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if (action != "on" && action != "shutdown") || !uuidPattern.MatchString(requestID) || !uuidPattern.MatchString(actor) {
+	if !validAction(action) || !uuidPattern.MatchString(requestID) || !uuidPattern.MatchString(actor) {
 		return Operation{}, 400, "INVALID_REQUEST", "A valid power action and request ID are required."
 	}
 	key := actor + ":" + strings.ToLower(requestID)
@@ -318,6 +327,15 @@ func (c *Controller) Start(action, requestID, actor string) (Operation, int, str
 		return Operation{}, 503, "SAFETY_UNAVAILABLE", "Could not start a power operation."
 	}
 	op := &Operation{ID: hex.EncodeToString(id[:]), RequestID: requestID, Action: action, Status: "running", Phase: "checking", Message: "Checking the Spark and its plug…", StartedAt: c.now().UTC(), actor: actor}
+	if action == "force_off" {
+		op.Message = "Preparing to cut power to the Spark..."
+		if c.busyLocked() {
+			c.cancelOperation()
+			now := c.now().UTC()
+			c.operation.Status, c.operation.Phase, c.operation.FinishedAt = "unknown", "interrupted", &now
+			c.operation.Message = "Superseded by emergency power off."
+		}
+	}
 	c.requests[key], c.operation, c.state.LastOperation = op, op, key
 	c.state.AdmissionClosed = true
 	c.syncAdmissionLocked()
@@ -328,13 +346,22 @@ func (c *Controller) Start(action, requestID, actor string) (Operation, int, str
 	}
 	response := *op
 	slog.Info("spark_power_operation", "actor_id", actor, "operation_id", op.ID, "action", action, "result", "accepted")
+	ctx, cancel := context.WithCancel(c.ctx)
+	c.cancelOperation = cancel
 	c.workers.Add(1)
-	go func() { defer c.workers.Done(); c.run(op) }()
+	go func() {
+		defer c.workers.Done()
+		defer cancel()
+		c.run(ctx, op)
+	}()
 	return response, 202, "", ""
 }
 func (c *Controller) phase(op *Operation, phase, message string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.operation != op {
+		return
+	}
 	if op.Phase != phase {
 		slog.Info("spark_power_phase", "actor_id", op.actor, "operation_id", op.ID, "phase", phase)
 	}
@@ -342,6 +369,10 @@ func (c *Controller) phase(op *Operation, phase, message string) {
 }
 func (c *Controller) finish(op *Operation, status, message string) {
 	c.mu.Lock()
+	if c.operation != op {
+		c.mu.Unlock()
+		return
+	}
 	now := c.now().UTC()
 	op.Status, op.Phase, op.Message, op.FinishedAt = status, status, message, &now
 	// Uncertain shutdown delivery requires fresh recovery before reopening admission.
@@ -357,17 +388,21 @@ func (c *Controller) finish(op *Operation, status, message string) {
 	slog.Info("spark_power_operation", "actor_id", op.actor, "operation_id", op.ID, "action", op.Action, "result", status, "message", message)
 }
 
-func (c *Controller) run(op *Operation) {
+func (c *Controller) run(parent context.Context, op *Operation) {
 	limit := startupDeadline
 	if op.Action == "shutdown" {
 		limit = drainDeadline + shutdownDeadline + 30*time.Second
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, limit)
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	select {
 	case c.slot <- struct{}{}:
 		defer func() { <-c.slot }()
 	case <-ctx.Done():
+		c.finish(op, "failed", "Operation cancelled before starting. No command was sent.")
+		return
+	}
+	if ctx.Err() != nil {
 		c.finish(op, "failed", "Operation cancelled before starting. No command was sent.")
 		return
 	}
@@ -378,6 +413,13 @@ func (c *Controller) run(op *Operation) {
 		return
 	}
 	defer s.close()
+	if op.Action == "force_off" {
+		if c.commandIntent(ctx, op, "OFF") {
+			c.phase(op, "cutting_power", "Turning off the Spark plug immediately...")
+			c.switchOff(ctx, s, op, "Spark plug power is off. Wait three minutes before powering on.")
+		}
+		return
+	}
 	r, err := s.read(ctx)
 	if err != nil {
 		c.unavailable("Spark plug unavailable.")
@@ -586,20 +628,30 @@ func (c *Controller) powerOff(ctx context.Context, s meterConnection, op *Operat
 			return
 		}
 		c.phase(op, "cutting_power", "Off-state checks passed. Turning off the plug…")
-		if _, err := s.relay(shutdownCtx, "OFF"); err != nil {
-			c.uncertain(op, "The OFF command could not be confirmed.")
-			return
-		}
-		state, err = s.relay(shutdownCtx, "")
-		if err != nil || state != "OFF" {
-			c.uncertain(op, "The OFF command could not be confirmed.")
-			return
-		}
-		c.setReading(meterReading{RelayState: "OFF", ReceivedAt: c.now()})
-		c.finish(op, "succeeded", "Spark shut down and plug power is off. Wait three minutes before powering on.")
+		c.switchOff(shutdownCtx, s, op, "Spark shut down and plug power is off. Wait three minutes before powering on.")
 		return
 	}
 }
+func (c *Controller) switchOff(ctx context.Context, s meterConnection, op *Operation, success string) {
+	if _, err := s.relay(ctx, "OFF"); err != nil {
+		c.uncertain(op, "The OFF command could not be confirmed.")
+		return
+	}
+	state, err := s.relay(ctx, "")
+	if err != nil || state != "OFF" {
+		c.uncertain(op, "The OFF command could not be confirmed.")
+		return
+	}
+	// A superseded startup may have energized the plug since the last observation.
+	if op.Action == "force_off" {
+		c.mu.Lock()
+		c.offSince = time.Time{}
+		c.mu.Unlock()
+	}
+	c.setReading(meterReading{RelayState: "OFF", ReceivedAt: c.now()})
+	c.finish(op, "succeeded", success)
+}
+
 func (c *Controller) abortCutoff(op *Operation) {
 	c.finish(op, "failed", "Shutdown checks timed out or were interrupted. No OFF command was sent; plug power is left unchanged.")
 }

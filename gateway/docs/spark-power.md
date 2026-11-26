@@ -2,7 +2,8 @@
 
 The Pi gateway reads and switches the plug at `192.168.1.126`, MQTT topic
 `dgx_spark_sg_power`, using the existing Pi Mosquitto broker. It requests a normal
-Spark shutdown over SSH before considering relay cutoff. The Pi meter remains
+Spark shutdown over SSH for routine power-off. A separate emergency action
+switches off the Spark plug directly. The Pi meter remains
 read-only and uses its own topic and MQTT connection.
 
 Admins see the Spark card under **Admin → Infrastructure**. Operators see the
@@ -250,12 +251,24 @@ abandons cutoff after ten minutes. High wattage resets the observation window;
 meter connection loss, missing samples or failed acknowledgement leave AC supplied.
 The sensor timestamps must advance with each shutdown sample. Missing, repeated,
 or regressing timestamps cancel cutoff and leave AC supplied, even if watts are low.
-A restart discards cutoff authority. There is no force-off or unconditional timer.
-If the Spark is already unreachable while the relay is on, use your normal
-administration path to investigate it; the UI will not infer that it is shut down.
+A gateway restart cancels unfinished operations. Failed shutdown checks leave the
+relay on until an operator explicitly requests another action.
 
 This meter check is a practical safeguard, not absolute proof of a completed OS
 shutdown. A low reading or failed network connection alone never authorizes cutoff.
+
+### Emergency restart of an unresponsive Spark
+
+Open **Power** (operator) or **Admin → Infrastructure** (admin), choose **Force
+power off**, and confirm the hard cut. The Pi sends OFF to the dedicated Spark
+plug even if SSH is unavailable or graceful shutdown is stuck. This interrupts
+running work and can cause data loss or filesystem corruption. The emergency
+action skips request draining, maintenance locks, shutdown inhibitors and wattage
+checks. It reports success after the relay confirms OFF.
+
+Once the plug has been observed off for three minutes, select **Power on**.
+The gateway, MQTT broker and plug must remain reachable throughout. Enable UEFI
+Auto Boot (section 1) for the Spark to start when AC returns.
 
 ## 7. Cooldowns and protecting AI work
 
@@ -266,7 +279,8 @@ Missed checks block shutdown until fresh plug and SSH readings return. The count
 is retained when the authenticated boot ID matches and uptime has not decreased;
 confirmed power-off, reboot or a non-ready OS state restarts it.
 These are precautionary platform policies, not NVIDIA-certified timing
-requirements or a guarantee of hardware lifespan. There is no administrator bypass.
+requirements or a guarantee of hardware lifespan. Emergency power-off bypasses
+the running cooldown; the three-minute power-on cooldown still applies.
 
 Accepting a shutdown request immediately closes admission to **new inference
 requests**, which receive an OpenAI-style `503`. Already admitted requests,
@@ -275,7 +289,7 @@ the shutdown operation is cancelled and admission reopens; no OS shutdown or
 relay command is sent. The shutdown-verification timeout starts only when the OS
 shutdown request is sent, separately from this five-minute drain period.
 
-Only a requested shutdown pauses inference; monitoring failures, startup and normal
+Both graceful shutdown and emergency power-off pause new inference; monitoring failures, startup and normal
 cooldowns do not. An unresolved shutdown requires five continuous minutes of
 authenticated readiness for one boot before admission reopens, including after a
 gateway restart. Readings, authentication, model permissions, model listing and health
@@ -306,8 +320,8 @@ sudo chmod 644 /var/lib/spark-power/maintenance.lock
 
 The parent directory is root-owned, so the restricted SSH account cannot remove
 the marker. Status reports the lock, and the root helper checks it again immediately
-before requesting shutdown. Admins and operators cannot bypass it through the web
-UI. Set it **before starting the work**, not after shutdown has already been requested.
+before requesting graceful shutdown. It cannot protect a job from an emergency
+power cut. Set it **before starting the work**, before shutdown has been requested.
 After completing maintenance, remove only the marker:
 
 ```sh

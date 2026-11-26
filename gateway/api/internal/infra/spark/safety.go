@@ -49,7 +49,14 @@ func (c *Controller) blockedLocked(action string, worker bool) (int, string, str
 	if c.ctx.Err() != nil {
 		return 503, "SAFETY_UNAVAILABLE", "The gateway is shutting down."
 	}
-	if c.setupError != "" {
+	if action == "force_off" {
+		if c.config.MeterError != "" {
+			return 503, "SAFETY_UNAVAILABLE", c.config.MeterError
+		}
+		if c.config.ControlError != "" {
+			return 503, "SAFETY_UNAVAILABLE", c.config.ControlError
+		}
+	} else if c.setupError != "" {
 		return 503, "SAFETY_UNAVAILABLE", c.setupError
 	}
 	if c.safetyError != "" {
@@ -58,8 +65,14 @@ func (c *Controller) blockedLocked(action string, worker bool) (int, string, str
 	if c.journal == nil {
 		return 503, "SAFETY_UNAVAILABLE", "Spark safety storage is not configured."
 	}
-	if !worker && c.busyLocked() {
+	if !worker && c.busyLocked() && (action != "force_off" || c.operation.Action == "force_off") {
 		return 409, "OPERATION_CONFLICT", "A Spark power operation is already running."
+	}
+	if action == "force_off" {
+		if !c.busyLocked() && c.freshReadingLocked() && c.reading.RelayState == "OFF" {
+			return 409, "NOT_READY", "The Spark plug is off."
+		}
+		return 0, "", ""
 	}
 	if !c.freshReadingLocked() {
 		return 409, "NOT_READY", "Waiting for fresh Spark plug readings."
@@ -227,6 +240,10 @@ func (c *Controller) reconcileLocked() {
 
 // Monitoring and power-control cooldowns must not block inference.
 func (c *Controller) syncAdmissionLocked() {
+	if c.busyLocked() && c.operation.Action == "force_off" {
+		c.admission.Close("Spark plug power is being cut. New AI requests are paused.")
+		return
+	}
 	if c.busyLocked() && c.operation.Action == "shutdown" {
 		c.admission.Close("Spark is shutting down. New AI requests are paused while active requests finish.")
 		return

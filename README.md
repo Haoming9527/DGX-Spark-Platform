@@ -42,7 +42,7 @@ A separate Linux server hosts the gateway so power controls remain reachable whe
 - **Make typed decisions** — decision models classify, estimate probabilities, and score through `/v1/systemone`, separate from chat.
 - **Manage access** — invite-gated signup, session authentication, user administration, and model restrictions.
 - **Monitor infrastructure** — live power, voltage, current, and energy readings from Athom/Tasmota plugs.
-- **Control the Spark** — power on remotely or request a graceful SSH shutdown followed by guarded plug cutoff.
+- **Control the Spark** — power on remotely, shut down gracefully, or cut plug power in an emergency.
 - **Separate responsibilities** — users get AI features, operators also get Spark controls, and admins manage the platform.
 
 Bring your own Ollama server, database, and domain. Optional power controls currently support the Spark/Tasmota setup.
@@ -349,6 +349,8 @@ Configure an authenticated, LAN-only Mosquitto broker on the gateway server. Set
 Power-on restores AC through the plug; enable **Auto Boot** in the Spark's UEFI. The broker and gateway must remain available while the Spark is off.
 
 **Shut down & power off** blocks new gateway inference and gives active requests up to five minutes to finish. It then requests graceful SSH shutdown and requires acknowledgement, SSH unavailability, and 60 continuous seconds of fresh readings at or below the calibrated off-state wattage before cutting power. Failed checks cancel cutoff; uncertain relay commands are not blindly retried.
+
+**Force power off** lets an admin or operator switch off the dedicated Spark plug if the machine hangs. Confirming it cuts AC without waiting for jobs, maintenance locks or SSH. Unsaved data can be lost. After three minutes of observed off time, use **Power on** to restart.
 
 Safeguards include a three-minute minimum off interval, a five-minute cooldown from authenticated readiness for each boot, persistent operation records, and restart recovery without command replay. Missed monitoring checks block shutdown until fresh readings return; they do not restart the cooldown for the same verified boot. Use the maintenance lock or shutdown inhibitors for work outside the gateway.
 

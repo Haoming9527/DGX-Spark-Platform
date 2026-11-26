@@ -114,7 +114,7 @@ func decodeState(raw []byte, destination *safetyState) error {
 		if !uuidPattern.MatchString(record.Actor) || !uuidPattern.MatchString(op.RequestID) || key != record.Actor+":"+strings.ToLower(op.RequestID) || len(op.ID) != 32 || op.StartedAt.IsZero() {
 			return errors.New("invalid operation history")
 		}
-		if op.Action != "on" && op.Action != "shutdown" {
+		if !validAction(op.Action) {
 			return errors.New("invalid action history")
 		}
 		switch op.Status {

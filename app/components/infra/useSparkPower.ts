@@ -6,6 +6,12 @@ import { isSparkControlErrorCode, isSparkPublicMessage, parseSparkOperation, par
 type PendingRequest = { action: SparkAction; request_id: string };
 type AccessError = "signed-out" | "forbidden" | null;
 
+const actionFields = {
+  on: ["can_power_on", "power_on_blocked_reason"],
+  shutdown: ["can_shutdown", "shutdown_blocked_reason"],
+  force_off: ["can_force_off", "force_off_blocked_reason"],
+} as const;
+
 function requestId() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   // LAN HTTP pages expose getRandomValues even when randomUUID requires HTTPS.
@@ -115,9 +121,12 @@ export function useSparkPower() {
 
   const submit = useCallback(async (action: SparkAction, retry = false) => {
     if (posting.current || blocked.current || !mounted.current) return;
-    if (pending.current && (!retry || pending.current.action !== action)) return;
-    if (!retry && (!snapshot || operation?.status === "running" || !(action === "on" ? snapshot.can_power_on : snapshot.can_shutdown))) {
-      setActionError((action === "on" ? snapshot?.power_on_blocked_reason : snapshot?.shutdown_blocked_reason) || "Wait for the current Spark status before requesting this action.");
+    if (retry && pending.current?.action !== action) return;
+    if (!retry && pending.current && (action !== "force_off" || pending.current.action === "force_off")) return;
+    const [allowed, blockedReason] = actionFields[action];
+    const busy = operation?.status === "running" && (action !== "force_off" || operation.action === "force_off");
+    if (!retry && (busy || !snapshot?.[allowed])) {
+      setActionError(snapshot?.[blockedReason] || "Wait for the current Spark status before requesting this action.");
       return;
     }
     const request = retry ? pending.current : { action, request_id: requestId() };

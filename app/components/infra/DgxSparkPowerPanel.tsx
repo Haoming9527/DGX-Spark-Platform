@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { Cpu, Loader2, Power } from "lucide-react";
 import { useSparkPower } from "./useSparkPower";
+import type { SparkAction } from "@/lib/infra/spark";
 
 function value(number: number | null | undefined, digits: number) {
   return number == null ? "—" : number.toLocaleString(undefined, { maximumFractionDigits: digits });
@@ -16,6 +17,10 @@ function interval(seconds: number) {
 const buttonBase = "inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-border px-4 py-2.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:bg-panel-hover disabled:text-muted disabled:opacity-100";
 const buttonClass = `${buttonBase} bg-panel text-foreground enabled:hover:bg-panel-hover`;
 const confirmButtonClass = `${buttonBase} bg-foreground text-background enabled:hover:bg-foreground/90`;
+const forceButtonClass = `${buttonBase} border-red-500/50 text-red-700 enabled:hover:bg-red-500/10 dark:text-red-400`;
+const actionLabels = { on: "Power on", shutdown: "Shut down & power off", force_off: "Force power off" } as const;
+const runningLabels = { on: "Starting", shutdown: "Shutting down", force_off: "Cutting power" } as const;
+type OffAction = Exclude<SparkAction, "on">;
 
 export function DgxSparkPowerPanel() {
   const { snapshot, operation, loading, error, accessError, submitting, actionError, retryRequest, submit } = useSparkPower();
@@ -24,15 +29,20 @@ export function DgxSparkPowerPanel() {
   const cancel = useRef<HTMLButtonElement>(null);
   const section = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
-  const [retryShutdown, setRetryShutdown] = useState(false);
+  const [confirmation, setConfirmation] = useState<{ action: OffAction; retry: boolean }>({ action: "shutdown", retry: false });
+  const forceOff = confirmation.action === "force_off";
   const running = operation?.status === "running";
   const operationMessage = operation?.action === "on" && operation.status === "succeeded"
     ? "Spark is online."
     : operation?.message;
   const busy = submitting || running;
   const controlsBlocked = busy || Boolean(retryRequest) || Boolean(accessError);
-  const shutdownConfirmationBlocked = busy || Boolean(accessError) ||
-    (retryShutdown ? !retryRequest : !snapshot?.can_shutdown);
+  const forceBusy = submitting || (running && operation.action === "force_off");
+  const forceBlocked = forceBusy || Boolean(accessError) || retryRequest?.action === "force_off" || !snapshot?.can_force_off;
+  const shutdownBlocked = controlsBlocked || !snapshot?.can_shutdown;
+  const confirmationBlocked = confirmation.retry
+    ? Boolean(accessError) || retryRequest?.action !== confirmation.action || (forceOff ? forceBusy : busy)
+    : (forceOff ? forceBlocked : shutdownBlocked);
   const powerOnReason = snapshot?.power_on_cooldown_seconds ?
     `Available in ${interval(snapshot.power_on_cooldown_seconds)}.` : snapshot?.power_on_blocked_reason;
   const shutdownReason = snapshot?.shutdown_cooldown_seconds ?
@@ -40,7 +50,7 @@ export function DgxSparkPowerPanel() {
   const issue = accessError ? null : snapshot?.configuration_error || snapshot?.error || error;
   const relayLabel = snapshot?.relay_state === "ON" ? "On" : snapshot?.relay_state === "OFF" ? "Off" : "Unknown";
   const machineLabel = loading ? "Checking…" : snapshot?.relay_state === "OFF" ? "Powered off" :
-    running ? operation.action === "on" ? "Starting" : operation.phase === "draining" ? "Finishing AI requests" : "Shutting down" :
+    running ? (operation.phase === "draining" ? "Finishing AI requests" : runningLabels[operation.action]) :
       snapshot?.machine_status === "online" ? "Online" :
         snapshot?.relay_state === "ON" ? "Power on; Spark unavailable" : "Unknown";
   const measurements = [
@@ -54,16 +64,16 @@ export function DgxSparkPowerPanel() {
     { label: "Total", reading: snapshot?.energy_total_kwh },
   ];
 
-  const confirmShutdown = (trigger: HTMLElement, retry = false) => {
+  const confirmPowerOff = (trigger: HTMLElement, action: OffAction, retry = false) => {
     opener.current = trigger;
-    setRetryShutdown(retry);
+    setConfirmation({ action, retry });
     dialog.current?.showModal();
     cancel.current?.focus();
   };
 
   useEffect(() => {
-    if (shutdownConfirmationBlocked) dialog.current?.close();
-  }, [shutdownConfirmationBlocked]);
+    if (confirmationBlocked) dialog.current?.close();
+  }, [confirmationBlocked]);
 
   return (
     <section ref={section} tabIndex={-1} className="sticker max-w-3xl px-5 py-6 sm:px-6" aria-labelledby={`${id}-title`} aria-busy={loading}>
@@ -126,11 +136,19 @@ export function DgxSparkPowerPanel() {
             {powerOnReason && <p id={`${id}-power-on-reason`} className="mt-2 text-sm leading-6 text-muted tabular-nums">{powerOnReason}</p>}
           </div>
           <div className="min-w-0 flex-1">
-            <button type="button" className={`${buttonClass} w-full`} aria-describedby={shutdownReason ? `${id}-shutdown-reason` : undefined} disabled={controlsBlocked || !snapshot?.can_shutdown} onClick={(event) => confirmShutdown(event.currentTarget)}>
+            <button type="button" className={`${buttonClass} w-full`} aria-describedby={shutdownReason ? `${id}-shutdown-reason` : undefined} disabled={shutdownBlocked} onClick={(event) => confirmPowerOff(event.currentTarget, "shutdown")}>
               Shut down &amp; power off
             </button>
             {shutdownReason && <p id={`${id}-shutdown-reason`} className="mt-2 text-sm leading-6 text-muted tabular-nums">{shutdownReason}</p>}
           </div>
+        </div>
+        <div className="mt-4">
+          <button type="button" className={forceButtonClass} disabled={forceBlocked}
+            aria-describedby={snapshot?.force_off_blocked_reason ? `${id}-force-reason` : undefined}
+            onClick={(event) => confirmPowerOff(event.currentTarget, "force_off")}>
+            Force power off
+          </button>
+          {snapshot?.force_off_blocked_reason && <p id={`${id}-force-reason`} className="mt-2 text-sm leading-6 text-muted">{snapshot.force_off_blocked_reason}</p>}
         </div>
         <div className="mt-3 text-sm leading-6" role="status" aria-live="polite" aria-atomic="true">
           {submitting ? <p className="flex items-center gap-2"><Loader2 className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />Sending request…</p> :
@@ -140,8 +158,8 @@ export function DgxSparkPowerPanel() {
           {actionError && <p className="mt-2 text-muted">{actionError}</p>}
         </div>
         {retryRequest && !accessError && (
-          <button type="button" className="mt-2 min-h-11 text-sm font-semibold underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={(event) => retryRequest.action === "shutdown" ? confirmShutdown(event.currentTarget, true) : void submit("on", true)}>
-            Retry the same {retryRequest.action === "on" ? "power-on" : "shutdown"} request
+          <button type="button" className="mt-2 min-h-11 text-sm font-semibold underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground disabled:cursor-not-allowed disabled:opacity-50" disabled={retryRequest.action === "force_off" ? forceBusy : busy} onClick={(event) => retryRequest.action === "on" ? void submit("on", true) : confirmPowerOff(event.currentTarget, retryRequest.action, true)}>
+            Retry the same “{actionLabels[retryRequest.action]}” request
           </button>
         )}
       </div>
@@ -150,14 +168,16 @@ export function DgxSparkPowerPanel() {
         if (opener.current?.isConnected && !opener.current.matches(":disabled")) opener.current.focus();
         else section.current?.focus();
       }}>
-        <h3 id={`${id}-confirm-title`} className="text-lg font-bold">Shut down DGX Spark?</h3>
-        <p id={`${id}-confirm-description`} className="mt-3 text-sm leading-6 text-muted">Blocks new AI requests and waits for active requests before shutting down. Other jobs may stop.</p>
+        <h3 id={`${id}-confirm-title`} className="text-lg font-bold">{forceOff ? "Cut power to DGX Spark now?" : "Shut down DGX Spark?"}</h3>
+        <p id={`${id}-confirm-description`} className="mt-3 text-sm leading-6 text-muted">{forceOff
+          ? "This switches the plug off immediately, even if the Spark is running or under maintenance. Active jobs stop, unsaved work is lost, and files being written may be corrupted."
+          : "Blocks new AI requests and waits for active requests before shutting down. Other jobs may stop."}</p>
         <div className="mt-6 flex flex-col-reverse gap-3 min-[420px]:flex-row min-[420px]:justify-end">
           <button ref={cancel} type="button" className={buttonClass} onClick={() => dialog.current?.close()}>Cancel</button>
-          <button type="button" className={confirmButtonClass} disabled={shutdownConfirmationBlocked} onClick={() => {
+          <button type="button" className={forceOff ? forceButtonClass : confirmButtonClass} disabled={confirmationBlocked} onClick={() => {
             dialog.current?.close();
-            void submit("shutdown", retryShutdown);
-          }}>Shut down &amp; power off</button>
+            void submit(confirmation.action, confirmation.retry);
+          }}>{actionLabels[confirmation.action]}</button>
         </div>
       </dialog>
     </section>

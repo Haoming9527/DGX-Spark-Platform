@@ -1,4 +1,8 @@
-export type SparkAction = "on" | "shutdown";
+export type SparkAction = "on" | "shutdown" | "force_off";
+
+export function isSparkAction(value: unknown): value is SparkAction {
+  return value === "on" || value === "shutdown" || value === "force_off";
+}
 
 // Only these deliberate, public refusals may be relayed from the control API.
 // Transport/server failures remain ambiguous and retain the original request ID.
@@ -43,8 +47,10 @@ export type SparkSnapshot = {
   operation: SparkOperation | null;
   can_power_on: boolean;
   can_shutdown: boolean;
+  can_force_off: boolean;
   power_on_blocked_reason: string | null;
   shutdown_blocked_reason: string | null;
+  force_off_blocked_reason: string | null;
   power_on_cooldown_seconds: number;
   shutdown_cooldown_seconds: number;
   maintenance_locked: boolean | null;
@@ -80,7 +86,7 @@ export function parseSparkOperation(value: unknown): SparkOperation | null {
   const data = object(value);
   if (!data || typeof data.id !== "string" || !data.id ||
     typeof data.request_id !== "string" || !data.request_id ||
-    (data.action !== "on" && data.action !== "shutdown") ||
+    !isSparkAction(data.action) ||
     !["running", "succeeded", "failed", "unknown"].includes(String(data.status)) ||
     typeof data.phase !== "string" || typeof data.message !== "string" || !timestamp(data.started_at)) return null;
   return {
@@ -105,6 +111,8 @@ export function parseSparkSnapshot(value: unknown): SparkSnapshot | null {
   // An older gateway cannot advertise the new safety checks. Fail closed instead
   // of treating missing protection fields as a zero-second cooldown.
   if (!nullableMessage(data.power_on_blocked_reason) || !nullableMessage(data.shutdown_blocked_reason) ||
+    (data.can_force_off !== undefined && typeof data.can_force_off !== "boolean") ||
+    (data.force_off_blocked_reason !== undefined && !nullableMessage(data.force_off_blocked_reason)) ||
     !count(data.power_on_cooldown_seconds) || !count(data.shutdown_cooldown_seconds) ||
     (data.maintenance_locked !== null && typeof data.maintenance_locked !== "boolean") ||
     !count(data.active_requests) || !nullableMessage(data.admission_blocked_reason)) return null;
@@ -128,8 +136,12 @@ export function parseSparkSnapshot(value: unknown): SparkSnapshot | null {
     operation,
     can_power_on: data.can_power_on,
     can_shutdown: data.can_shutdown,
+    can_force_off: data.can_force_off === true,
     power_on_blocked_reason: data.power_on_blocked_reason,
     shutdown_blocked_reason: data.shutdown_blocked_reason,
+    force_off_blocked_reason: data.can_force_off === undefined
+      ? "Update the Spark gateway to enable emergency power control."
+      : data.force_off_blocked_reason ?? null,
     power_on_cooldown_seconds: data.power_on_cooldown_seconds,
     shutdown_cooldown_seconds: data.shutdown_cooldown_seconds,
     maintenance_locked: data.maintenance_locked,

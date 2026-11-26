@@ -2,6 +2,7 @@ import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 import {
+  isSparkAction,
   isSparkControlErrorCode,
   isSparkPublicMessage,
   parseSparkOperation,
@@ -73,10 +74,10 @@ export async function readSparkAction(req: NextRequest): Promise<{ action: Spark
   }
   const body = value as Record<string, unknown>;
   if (
-    (body.action !== "on" && body.action !== "shutdown") ||
+    !isSparkAction(body.action) ||
     typeof body.request_id !== "string" || !UUID.test(body.request_id)
   ) {
-    throw new SparkGatewayError("INVALID_REQUEST", "Choose power on or shutdown and provide a valid request ID.", 400);
+    throw new SparkGatewayError("INVALID_REQUEST", "Choose a supported power action and provide a valid request ID.", 400);
   }
   return { action: body.action, request_id: body.request_id };
 }
@@ -169,7 +170,7 @@ export async function runSparkAction(
   actorID: string,
 ) {
   const operation = parseSparkOperation(await gatewayRequest(req, { ...action, actorID }));
-  if (!operation) {
+  if (!operation || operation.action !== action.action || operation.request_id !== action.request_id) {
     throw new SparkGatewayError("INVALID_RESPONSE", "The power response is invalid. Check the current Spark status before retrying.", 502);
   }
   return NextResponse.json(operation, { status: 202, headers: NO_STORE });
